@@ -22,7 +22,7 @@ pub use budget::{Attempt, LedgerSnapshot, TrialLedger, Usage};
 #[cfg(windows)]
 pub use credentials::{CREDENTIAL_TARGET, LocalCredentials, local_settings};
 #[cfg(windows)]
-pub use free_only::FreeOnlyStatusSource;
+pub use free_only::{FreeOnlyStatusSource, child_environment};
 pub use pcm::{PcmSpoolWriter, PcmStream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -322,6 +322,9 @@ pub enum CloudError {
     Configuration,
     BudgetUnknown,
     ProtectionUnavailable,
+    /// The protection check's CLI could not reach Alibaba at all (#57): a
+    /// leftover local proxy or the network, never a quota/protection answer.
+    CliNetwork,
     BudgetExhausted,
     Ledger,
     LedgerBusy,
@@ -344,6 +347,7 @@ impl fmt::Display for CloudError {
             Self::Configuration => "Cloud trial requires a valid Alibaba workspace, a cn-beijing region and a whitelisted ASR model (qwen-audio-3.1-asr-flash-message or qwen-audio-3.1-asr-flash-streaming); check the local configuration",
             Self::BudgetUnknown => "The maximum charge for this cloud trial cannot yet be confirmed. No audio was sent. Use local recognition for now; see the local cloud-trial configuration guide for the remaining requirements",
             Self::ProtectionUnavailable => "The Alibaba trial's free-only protection could not be verified for the selected default workspace and model. No audio was sent. Check the existing CLI login, quota protection and expiry locally; received audio is retained",
+            Self::CliNetwork => "The Alibaba trial's free-only protection could not be verified because the CLI could not reach the network (a leftover local proxy or a network problem is likely). No audio was sent. Check the local HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY environment and the connection; received audio is retained",
             Self::BudgetExhausted => "The shared CNY 50 trial budget has insufficient uncommitted funds; no new cloud task was sent",
             Self::Ledger => "The shared trial cost ledger cannot be read or safely persisted. No new paid request is allowed; preserve the ledger and check local storage",
             Self::LedgerBusy => "The shared trial cost ledger is in use by another process; no new cloud request was allowed",

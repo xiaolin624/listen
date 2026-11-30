@@ -121,7 +121,7 @@ fn parse(bytes: &[u8]) -> Result<Value, CloudError> {
     if bytes.len() as u64 > MAX_OUTPUT {
         return Err(CloudError::ProtectionUnavailable);
     }
-    serde_json::from_slice(bytes).map_err(|_| CloudError::ProtectionUnavailable)
+    first_json(bytes)
 }
 /// The installed CLI prints a one-element array for a single-model free quota.
 /// Accept that real shape (and a bare object for compatibility), but never pick
@@ -189,7 +189,136 @@ fn beijing_date(seconds: u64) -> Result<(u32, u32, u32), CloudError> {
     Err(CloudError::ProtectionUnavailable)
 }
 
+/// Alibaba service hosts that the CLI must reach directly. They are appended to
+/// the inherited `NO_PROXY` so a leftover local proxy that no longer runs cannot
+/// block the protection check (#57). The model path already goes direct (WinHTTP,
+/// system proxy off on the reported machine), so the check uses the same path.
+const ALI_NO_PROXY: [&str; 6] = [
+    "aliyuncs.com",
+    ".aliyuncs.com",
+    "alibabacloud.com",
+    ".alibabacloud.com",
+    "aliyun.com",
+    ".aliyun.com",
+];
+
+/// The `NO_PROXY` value handed to the CLI: the inherited entries are kept in
+/// order, the Alibaba hosts are appended, and no entry is listed twice. Entries
+/// are compared without case because `NO_PROXY` host matching is case-insensitive.
+/// Nothing is removed, so a proxy that is genuinely needed keeps working.
+fn merged_no_proxy(inherited: Option<&str>) -> String {
+    let mut entries: Vec<&str> = Vec::new();
+    for entry in inherited.unwrap_or_default().split(',') {
+        let entry = entry.trim();
+        if !entry.is_empty() && !entries.iter().any(|kept| kept.eq_ignore_ascii_case(entry)) {
+            entries.push(entry);
+        }
+    }
+    for host in ALI_NO_PROXY {
+        if !entries.iter().any(|kept| kept.eq_ignore_ascii_case(host)) {
+            entries.push(host);
+        }
+    }
+    entries.join(",")
+}
+
+/// CLI failures that mean the request never reached Alibaba. The CLI is Node +
+/// undici, so a dead local proxy surfaces as one of these codes.
+const CONNECTION_FAILURES: [&str; 5] = [
+    "ECONNREFUSED",
+    "ETIMEDOUT",
+    "ENOTFOUND",
+    "EHOSTUNREACH",
+    "ECONNRESET",
+];
+
+/// Why a failed CLI invocation failed, judged only from its stderr. The two
+/// classes need different repairs, so they must not share one message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliFailure {
+    /// No connection was made at all: a local proxy or the network is the cause.
+    Network,
+    /// Anything else, including a service answer about quota or protection.
+    Protection,
+}
+
+fn classify_cli_failure(stderr: &str) -> CliFailure {
+    let upper = stderr.to_ascii_uppercase();
+    if CONNECTION_FAILURES.iter().any(|code| upper.contains(*code)) {
+        CliFailure::Network
+    } else {
+        CliFailure::Protection
+    }
+}
+
+/// Turn a failed CLI invocation into the user-visible error. A connection code on
+/// stderr means nothing was sent to Alibaba, so naming quota or protection would
+/// send the user to the wrong repair.
+fn cli_failure(stderr: &[u8]) -> CloudError {
+    let stderr = String::from_utf8_lossy(stderr);
+    match classify_cli_failure(&stderr) {
+        CliFailure::Network => CloudError::CliNetwork,
+        CliFailure::Protection => CloudError::ProtectionUnavailable,
+    }
+}
+
+/// Parent variables the CLI genuinely needs: a shell to run `bl.cmd`, node's
+/// home (the CLI keeps its login in `%USERPROFILE%\.bailian`), and its temp
+/// directory. Nothing else is inherited, so no proxy variable can leak in.
+const INHERITED_CHILD_KEYS: [&str; 10] = [
+    "PATH",
+    "SystemRoot",
+    "PATHEXT",
+    "ComSpec",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+];
+
+/// Pure: the complete environment for the CLI. `parent` is the case-insensitive
+/// lookup the caller provides (on Windows `std::env::var` already is one).
+///
+/// Proxy variables are deliberately absent rather than inherited: the model path
+/// itself is direct (WinHTTP, system proxy off on the reported machine), a
+/// leftover local proxy must not block a read-only check (#57), and duplicate
+/// `HTTP_PROXY`/`http_proxy` keys are avoided entirely. A machine that really
+/// needs a proxy then reports the network failure it has, instead of a quota lie.
+pub fn child_environment(parent: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut environment: Vec<(String, String)> = INHERITED_CHILD_KEYS
+        .iter()
+        .filter_map(|key| parent(key).map(|value| ((*key).to_owned(), value)))
+        .collect();
+    let inherited_no_proxy = parent("NO_PROXY");
+    let no_proxy = merged_no_proxy(inherited_no_proxy.as_deref());
+    environment.push(("NO_PROXY".to_owned(), no_proxy.clone()));
+    environment.push(("no_proxy".to_owned(), no_proxy));
+    environment.push(("BAILIAN_CALLER_TYPE".to_owned(), "script".to_owned()));
+    environment.push(("BAILIAN_CALLER_NAME".to_owned(), "codex".to_owned()));
+    environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
+    environment
+}
+
+/// The first JSON value in `bytes`, ignoring anything after it. The CLI prints
+/// one value and may append a second, non-fatal one (for example a self-update
+/// warning); only the first value is the answer.
+fn first_json(bytes: &[u8]) -> Result<Value, CloudError> {
+    serde_json::Deserializer::from_slice(bytes)
+        .into_iter::<Value>()
+        .next()
+        .ok_or(CloudError::ProtectionUnavailable)?
+        .map_err(|_| CloudError::ProtectionUnavailable)
+}
+
 fn query(arguments: &[&str]) -> Result<Vec<u8>, CloudError> {
+    // #57: the CLI must not inherit the parent environment. A leftover local
+    // proxy (and the duplicate `HTTP_PROXY`/`http_proxy` keys this machine
+    // carries) turned every check into a connection failure, while the model path
+    // itself is direct (WinHTTP, system proxy off). Only what the CLI needs is
+    // passed, so the read-only check uses the same network path as the model.
+    let environment = child_environment(|key| std::env::var(key).ok());
     let mut child = Command::new("cmd.exe")
         .args(["/d", "/s", "/c", "bl.cmd"])
         .args(arguments)
@@ -203,16 +332,11 @@ fn query(arguments: &[&str]) -> Result<Vec<u8>, CloudError> {
             "--timeout",
             "10",
         ])
-        .env("BAILIAN_CALLER_TYPE", "script")
-        .env("BAILIAN_CALLER_NAME", "codex")
-        .env("NO_COLOR", "1")
-        .env_remove("BAILIAN_SKILL_NAME")
-        .env_remove("BAILIAN_SKILL_VERSION")
-        .env_remove("LISTEN_ALI_API_KEY")
-        .env_remove("BAILIAN_WORKSPACE_ID")
+        .env_clear()
+        .envs(environment)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         // No CLI code can spawn an unowned descendant before Job assignment.
         .creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0)
         .spawn()
@@ -235,6 +359,10 @@ fn query(arguments: &[&str]) -> Result<Vec<u8>, CloudError> {
         .stdout
         .take()
         .ok_or(CloudError::ProtectionUnavailable)?;
+    let error_output = child
+        .stderr
+        .take()
+        .ok_or(CloudError::ProtectionUnavailable)?;
     let (send, receive) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -244,6 +372,18 @@ fn query(arguments: &[&str]) -> Result<Vec<u8>, CloudError> {
             .map(|_| bytes)
             .map_err(|_| CloudError::ProtectionUnavailable);
         let _ = send.send(result);
+    });
+    // Read the other pipe concurrently too: the CLI writes its error there, and an
+    // unread pipe could block the very command whose failure we must classify.
+    let (send_error, receive_error) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = error_output
+            .take(MAX_OUTPUT + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+            .map_err(|_| CloudError::ProtectionUnavailable);
+        let _ = send_error.send(result);
     });
     let started = Instant::now();
     let result = (|| {
@@ -261,7 +401,17 @@ fn query(arguments: &[&str]) -> Result<Vec<u8>, CloudError> {
                 .map_err(|_| CloudError::ProtectionUnavailable)?
             {
                 if !status.success() {
-                    return Err(CloudError::ProtectionUnavailable);
+                    // The command has exited. Terminate any remaining descendants
+                    // before waiting for pipe EOF; then the CLI's own stderr says
+                    // whether it ever reached Alibaba (#57).
+                    unsafe {
+                        let _ = TerminateJobObject(job.0, 1);
+                    }
+                    let stderr = match receive_error.recv_timeout(Duration::from_millis(250)) {
+                        Ok(Ok(bytes)) => bytes,
+                        _ => Vec::new(),
+                    };
+                    return Err(cli_failure(&stderr));
                 }
                 // The command has exited. Terminate any remaining descendants
                 // before waiting for pipe EOF; they may still own inherited
@@ -281,7 +431,16 @@ fn query(arguments: &[&str]) -> Result<Vec<u8>, CloudError> {
                 return Ok(bytes);
             }
             if started.elapsed() >= QUERY_DEADLINE {
-                return Err(CloudError::ProtectionUnavailable);
+                // A hung CLI may have already written a connection error; kill the
+                // tree so the error pipe reaches EOF, then classify what it said.
+                unsafe {
+                    let _ = TerminateJobObject(job.0, 1);
+                }
+                let stderr = match receive_error.recv_timeout(Duration::from_millis(250)) {
+                    Ok(Ok(bytes)) => bytes,
+                    _ => Vec::new(),
+                };
+                return Err(cli_failure(&stderr));
             }
             thread::sleep(Duration::from_millis(10));
         }
@@ -370,6 +529,209 @@ impl Drop for QueryJob {
         unsafe {
             let _ = TerminateJobObject(self.0, 1);
             let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    const ALI_HOSTS: &str =
+        "aliyuncs.com,.aliyuncs.com,alibabacloud.com,.alibabacloud.com,aliyun.com,.aliyun.com";
+
+    #[test]
+    fn a_missing_no_proxy_gets_only_the_alibaba_hosts() {
+        assert_eq!(merged_no_proxy(None), ALI_HOSTS);
+        // An inherited blank value is the same as no value: the CLI must never
+        // receive an empty NO_PROXY entry.
+        assert_eq!(merged_no_proxy(Some("")), ALI_HOSTS);
+        assert_eq!(merged_no_proxy(Some(" , ,")), ALI_HOSTS);
+    }
+
+    #[test]
+    fn an_inherited_no_proxy_keeps_its_entries_and_gains_the_alibaba_hosts() {
+        assert_eq!(
+            merged_no_proxy(Some(" localhost ,127.0.0.1,api.deepseek.com ")),
+            format!("localhost,127.0.0.1,api.deepseek.com,{ALI_HOSTS}")
+        );
+    }
+
+    #[test]
+    fn alibaba_hosts_already_present_are_not_duplicated() {
+        // The machine already carries these two forms; only the remaining four
+        // Alibaba entries may be appended.
+        assert_eq!(
+            merged_no_proxy(Some("localhost,aliyuncs.com,.aliyuncs.com")),
+            "localhost,aliyuncs.com,.aliyuncs.com,alibabacloud.com,.alibabacloud.com,aliyun.com,.aliyun.com"
+        );
+        // Host matching is case-insensitive, so an upper-case entry already
+        // covers the lower-case host. The dot form is a separate entry and is
+        // still appended.
+        assert_eq!(
+            merged_no_proxy(Some("ALIYUNCS.COM")),
+            "ALIYUNCS.COM,.aliyuncs.com,alibabacloud.com,.alibabacloud.com,aliyun.com,.aliyun.com"
+        );
+    }
+
+    #[test]
+    fn a_connection_layer_cli_failure_is_classified_as_unreachable() {
+        for code in CONNECTION_FAILURES {
+            // The shape the installed CLI really prints on stderr when the
+            // leftover local proxy refuses the connection.
+            let stderr = format!(
+                "(node:1) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental\n\
+                 {{\"error\":{{\"code\":6,\"message\":\"Network request failed: {code}: connect {code} 127.0.0.1:7897\"}}}}"
+            );
+            assert_eq!(
+                classify_cli_failure(&stderr),
+                CliFailure::Network,
+                "the CLI never connected: {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_service_answer_is_not_classified_as_a_network_failure() {
+        // The CLI reached Alibaba and something about the account/quota/protection
+        // was refused, or the CLI failed locally for another reason: retrying the
+        // network would not help, so the protection wording keeps applying.
+        for stderr in [
+            "",
+            "Blade: command not found",
+            "{\"error\":{\"code\":3,\"message\":\"invalid model\"}}",
+            "{\"error\":{\"message\":\"free quota exhausted for this workspace\"}}",
+        ] {
+            assert_eq!(
+                classify_cli_failure(stderr),
+                CliFailure::Protection,
+                "{stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_error_code_case_does_not_change_the_classification() {
+        assert_eq!(
+            classify_cli_failure("connect econnrefused 127.0.0.1:9"),
+            CliFailure::Network
+        );
+        assert_eq!(
+            classify_cli_failure("getaddrinfo enotfound api.aliyuncs.com"),
+            CliFailure::Network
+        );
+    }
+
+    #[test]
+    fn an_unreachable_cli_names_the_network_instead_of_quota_or_protection() {
+        // The two causes need different repairs, so they must not share a message.
+        let network = CloudError::CliNetwork.to_string();
+        let protection = CloudError::ProtectionUnavailable.to_string();
+        assert!(network.contains("could not reach the network"), "{network}");
+        assert!(network.contains("proxy"), "{network}");
+        assert_ne!(network, protection);
+        assert!(protection.contains("free-only protection"), "{protection}");
+    }
+
+    /// A parent environment with case-insensitive lookup, like Windows.
+    fn parent_with(entries: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = entries
+            .iter()
+            .map(|(key, value)| (key.to_ascii_lowercase(), (*value).to_owned()))
+            .collect();
+        move |key| map.get(&key.to_ascii_lowercase()).cloned()
+    }
+
+    const CLI_NEEDS: [(&str, &str); 10] = [
+        ("PATH", r"C:\node"),
+        ("SystemRoot", r"C:\Windows"),
+        ("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+        ("ComSpec", r"C:\Windows\System32\cmd.exe"),
+        ("TEMP", r"C:\Temp"),
+        ("TMP", r"C:\Temp"),
+        ("USERPROFILE", r"C:\Users\me"),
+        ("HOME", r"C:\Users\me"),
+        ("APPDATA", r"C:\Users\me\AppData\Roaming"),
+        ("LOCALAPPDATA", r"C:\Users\me\AppData\Local"),
+    ];
+
+    #[test]
+    fn the_child_environment_carries_no_proxy_variable_at_all() {
+        let mut entries = CLI_NEEDS.to_vec();
+        entries.extend([
+            ("HTTP_PROXY", "http://127.0.0.1:7897"),
+            ("HTTPS_PROXY", "http://127.0.0.1:7897"),
+            ("ALL_PROXY", "http://127.0.0.1:7897"),
+            ("http_proxy", "http://127.0.0.1:7897"),
+            ("https_proxy", "http://127.0.0.1:7897"),
+            ("all_proxy", "http://127.0.0.1:7897"),
+        ]);
+        let environment = child_environment(parent_with(&entries));
+        for proxy in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            assert!(
+                !environment
+                    .iter()
+                    .any(|(key, _)| key.eq_ignore_ascii_case(proxy)),
+                "{proxy} leaked into the CLI environment: {environment:?}"
+            );
+        }
+        let value = |key: &str| {
+            environment
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value("PATH"), Some(r"C:\node"));
+        assert_eq!(value("USERPROFILE"), Some(r"C:\Users\me"));
+        assert_eq!(value("BAILIAN_CALLER_TYPE"), Some("script"));
+        assert_eq!(value("BAILIAN_CALLER_NAME"), Some("codex"));
+        assert_eq!(value("NO_COLOR"), Some("1"));
+        let no_proxy = value("NO_PROXY").expect("NO_PROXY is always set");
+        assert!(no_proxy.contains("aliyuncs.com"), "{no_proxy}");
+        assert!(no_proxy.contains("alibabacloud.com"), "{no_proxy}");
+        assert!(no_proxy.contains("aliyun.com"), "{no_proxy}");
+        assert_eq!(value("no_proxy"), Some(no_proxy));
+    }
+
+    #[test]
+    fn a_missing_parent_variable_is_left_out_instead_of_passed_empty() {
+        let environment = child_environment(parent_with(&[("PATH", r"C:\node")]));
+        assert!(!environment.iter().any(|(key, _)| key == "USERPROFILE"));
+        // The derived NO_PROXY is still complete, and the CLI still gets its own
+        // fixed variables.
+        let value = |key: &str| {
+            environment
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        assert!(value("NO_PROXY").unwrap().contains("aliyun.com"));
+        assert_eq!(value("BAILIAN_CALLER_TYPE"), Some("script"));
+    }
+
+    #[test]
+    fn a_trailing_second_json_value_is_not_fatal() {
+        // bl 2.14.0 prints one JSON array and may append a warning value.
+        let bytes =
+            br#"[{"workspaceId":"w","default":true}]{"warning":"a newer CLI is available"}"#;
+        let parsed = parse(bytes).expect("the first value is the answer");
+        assert_eq!(parsed[0]["workspaceId"].as_str(), Some("w"));
+        assert_eq!(
+            single_record(bytes.to_vec()).unwrap()["default"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_missing_first_json_value_is_still_a_protection_failure() {
+        for bytes in [&b""[..], b"not json", b"{"] {
+            assert_eq!(
+                parse(bytes).err(),
+                Some(CloudError::ProtectionUnavailable),
+                "{:?}",
+                String::from_utf8_lossy(bytes)
+            );
         }
     }
 }
