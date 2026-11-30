@@ -52,7 +52,9 @@ use recognition::{
 use segments::{Change, SegmentStore};
 use storage::Storage;
 use streaming::{CaptureProgress, SegmentStream};
-use target_write::{AppendValue, TargetWriteSession, WriteRule, Written};
+use target_write::{
+    AppendValue, TargetWriteSession, WriteRule, Written, await_writable, still_unwritable,
+};
 use transition::{Cause, Context, Notes, Partial, Record, RecordRequest, Transition};
 
 pub type AppResult<T> = Result<T, String>;
@@ -143,9 +145,32 @@ pub trait TargetSelection: Send + Sync {
     fn focused_target(&self) -> AppResult<Option<Box<dyn Target>>>;
 }
 
+/// What a bound target reports about accepting output right now (#58).
+///
+/// A CEF/Electron host keeps its composer read-only (or disabled) while it is still
+/// generating its own reply, and accepts output again once it stops. Only that state is
+/// worth a bounded wait; any other refusal is final and must reach the user through the
+/// existing fallback wording instead of delaying it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetReadiness {
+    /// Output may be attempted now.
+    Ready,
+    /// The bound editor is read-only or disabled for the moment. A bounded wait may
+    /// find it writable again; the wait never selects a different editor.
+    TemporarilyUnwritable,
+    /// The bound editor refuses output for a final reason (destroyed, rebuilt, no
+    /// longer an editor, ...). Waiting cannot change it.
+    Refused,
+}
+
 /// A bound external editor. Replacing a value never sends keyboard or submit actions.
 pub trait Target: Send {
     fn content(&mut self) -> AppResult<String>;
+    /// Whether this bound target accepts output right now. The default says ready, so
+    /// an adapter that cannot report a state never delays a delivery.
+    fn readiness(&mut self) -> TargetReadiness {
+        TargetReadiness::Ready
+    }
     /// Replace only if the latest draft still equals `expected`, and return success
     /// only after reading back the complete replacement. An error may mean output
     /// happened partially; callers must retain the transcript and never retry it or
@@ -260,6 +285,11 @@ pub struct Timing {
     /// The one write attempt and its complete read-back confirmation, as the target
     /// adapter reports them.
     pub delivery_write_ms: Option<u64>,
+    /// Time spent waiting for the bound target to accept output again (#58). A host
+    /// reports its composer read-only while it is still generating a reply, so this is
+    /// the part of `delivery_ms` that a temporarily unwritable target adds. Zero when
+    /// the target was writable at the first probe.
+    pub delivery_target_wait_ms: Option<u64>,
     /// The fail-closed delivery record (`delivery.json`) saves before and after the
     /// write. This is the part that grows with confirmed history.
     pub delivery_save_ms: Option<u64>,
@@ -794,6 +824,7 @@ fn delivery_worker(
         timing.delivery_read_ms = outcome.read_ms;
         timing.delivery_write_ms = outcome.write_ms;
         timing.delivery_save_ms = outcome.save_ms;
+        timing.delivery_target_wait_ms = outcome.target_wait_ms;
         let _ = completion.send(Delivered {
             sequence: job.sequence,
             text: job.text,
@@ -887,6 +918,9 @@ struct DeliveryOutcome {
     read_ms: Option<u64>,
     write_ms: Option<u64>,
     save_ms: Option<u64>,
+    /// Time this delivery spent waiting for the bound target to become writable
+    /// again (#58). Absent only when no target was bound at all.
+    target_wait_ms: Option<u64>,
 }
 
 impl DeliveryOutcome {
@@ -899,6 +933,7 @@ impl DeliveryOutcome {
             read_ms: None,
             write_ms: None,
             save_ms: None,
+            target_wait_ms: None,
         }
     }
 }
@@ -925,12 +960,24 @@ fn deliver(
             return DeliveryOutcome::fallback(detail);
         }
     };
+    // #58: a host keeps its composer read-only while it is still generating its own
+    // reply. The wait only ever asks the editor bound at capture start.
+    let wait = await_writable(&target);
+    if wait.expired {
+        let detail = not_delivered(still_unwritable());
+        ledger.keep_pending(sequence, &detail);
+        let mut outcome = DeliveryOutcome::fallback(detail);
+        outcome.target_wait_ms = Some(wait.waited_ms);
+        return outcome;
+    }
     let session = match TargetWriteSession::open(target.clone()) {
         Ok(session) => session,
         Err(error) => {
             let detail = not_delivered(error);
             ledger.keep_pending(sequence, &detail);
-            return DeliveryOutcome::fallback(detail);
+            let mut outcome = DeliveryOutcome::fallback(detail);
+            outcome.target_wait_ms = Some(wait.waited_ms);
+            return outcome;
         }
     };
     let attempt = session.write(
@@ -956,6 +1003,7 @@ fn deliver(
             read_ms: None,
             write_ms: attempt.write_ms,
             save_ms: attempt.save_ms,
+            target_wait_ms: None,
         },
         Written::Unconfirmed { delivery, detail } => DeliveryOutcome {
             delivery,
@@ -965,6 +1013,7 @@ fn deliver(
             read_ms: None,
             write_ms: attempt.write_ms,
             save_ms: attempt.save_ms,
+            target_wait_ms: None,
         },
         Written::Refused { reason } => {
             // `WriteRule::delivery` never requires the started marker, so this arm
@@ -976,6 +1025,7 @@ fn deliver(
     };
     outcome.lock_ms = Some(session.lock_ms());
     outcome.read_ms = Some(session.read_ms());
+    outcome.target_wait_ms = Some(wait.waited_ms);
     outcome
 }
 
@@ -1003,6 +1053,14 @@ fn deliver_late(
     };
     if let Err(reason) = ledger.wait_baseline(sequence) {
         return keep_late(ledger, sequence, &reason);
+    }
+    // #58: the same bounded wait applies to a late result; it asks the editor bound at
+    // capture start and selects nothing else.
+    let wait = await_writable(&target);
+    if wait.expired {
+        let mut outcome = keep_late(ledger, sequence, &still_unwritable());
+        outcome.target_wait_ms = Some(wait.waited_ms);
+        return outcome;
     }
     let session = match TargetWriteSession::open(target.clone()) {
         Ok(session) => session,
@@ -1040,6 +1098,7 @@ fn deliver_late(
                     read_ms: None,
                     write_ms: attempt.write_ms,
                     save_ms: attempt.save_ms,
+                    target_wait_ms: None,
                 },
                 Written::Unconfirmed { delivery, detail } => DeliveryOutcome {
                     delivery,
@@ -1049,11 +1108,13 @@ fn deliver_late(
                     read_ms: None,
                     write_ms: attempt.write_ms,
                     save_ms: attempt.save_ms,
+                    target_wait_ms: None,
                 },
                 Written::Refused { reason } => return keep_late(ledger, sequence, &reason),
             };
             outcome.lock_ms = Some(session.lock_ms());
             outcome.read_ms = Some(session.read_ms());
+            outcome.target_wait_ms = Some(wait.waited_ms);
             outcome
         }
     }
@@ -3787,6 +3848,7 @@ impl Application {
             "delivery_read_ms": timing.delivery_read_ms,
             "delivery_write_ms": timing.delivery_write_ms,
             "delivery_save_ms": timing.delivery_save_ms,
+            "delivery_target_wait_ms": timing.delivery_target_wait_ms,
         });
         if let Ok(mut file) = fs::OpenOptions::new()
             .create(true)

@@ -25,7 +25,7 @@
 //! checks run before every single key.
 
 use crate::{
-    AppResult, Target, TargetSelection, paste,
+    AppResult, Target, TargetReadiness, TargetSelection, paste,
     target_write::{appended_part, separator},
 };
 use std::{
@@ -264,6 +264,14 @@ enum Confirmation {
     Unconfirmed,
 }
 
+/// What the bound editor's writability check found. It separates the two states a
+/// delivery may wait out from every final refusal (#58).
+enum Writability {
+    Writable,
+    ReadOnly,
+    Disabled,
+}
+
 /// One delivery attempt's stage timings, appended as a JSON line to
 /// `LISTEN_DELIVERY_TRACE` when that environment variable names a file.
 ///
@@ -465,6 +473,9 @@ impl TargetSelection for NativeTargets {
                     Ok(Request::Read(reply)) => {
                         let _ = reply.send(editor.content());
                     }
+                    Ok(Request::Readiness(reply)) => {
+                        let _ = reply.send(editor.readiness());
+                    }
                     Ok(Request::Replace {
                         expected,
                         replacement,
@@ -543,6 +554,9 @@ fn foreground_focus() -> AppResult<Option<Focus>> {
 
 enum Request {
     Read(mpsc::Sender<AppResult<String>>),
+    /// Ask the bound editor whether it accepts output right now (#58). The answer is
+    /// only ever about the element selected at capture start.
+    Readiness(mpsc::Sender<TargetReadiness>),
     Replace {
         expected: String,
         replacement: String,
@@ -567,6 +581,16 @@ impl Target for NativeTarget {
             .send(Request::Read(reply))
             .map_err(|e| format!("The original target is unavailable: {e}"))?;
         response(receive)
+    }
+
+    fn readiness(&mut self) -> TargetReadiness {
+        let (reply, receive) = mpsc::channel();
+        if self.requests.send(Request::Readiness(reply)).is_err() {
+            return TargetReadiness::Refused;
+        }
+        receive
+            .recv_timeout(REPLY_TIMEOUT)
+            .unwrap_or(TargetReadiness::Refused)
     }
 
     fn replace(&mut self, expected: &str, replacement: &str) -> AppResult<()> {
@@ -842,9 +866,11 @@ impl NativeEditor {
         belongs_to_root(&self.automation, &self.element, &self.focus)
     }
 
-    /// Output is only attempted while the selected editor is still the same live,
-    /// enabled, non-password and writable editor of the selected window.
-    fn validate_writable(&self) -> AppResult<()> {
+    /// What the bound editor's writability check found. Only a control that is
+    /// read-only or disabled is a state a delivery may wait out (#58): a host keeps its
+    /// composer that way while it is still generating its own reply. Every identity,
+    /// control-type and password refusal stays final.
+    fn writability(&self) -> AppResult<Writability> {
         self.validate_identity()?;
         let control_type = unsafe {
             self.element
@@ -861,7 +887,7 @@ impl NativeEditor {
                 .as_bool()
         };
         if !enabled {
-            return Err("The original target is disabled".into());
+            return Ok(Writability::Disabled);
         }
         let password = unsafe {
             self.element
@@ -879,9 +905,33 @@ impl NativeEditor {
                 .as_bool()
         };
         if read_only {
-            return Err("The original target is read-only".into());
+            return Ok(Writability::ReadOnly);
         }
-        Ok(())
+        Ok(Writability::Writable)
+    }
+
+    /// Output is only attempted while the selected editor is still the same live,
+    /// enabled, non-password and writable editor of the selected window.
+    fn validate_writable(&self) -> AppResult<()> {
+        match self.writability()? {
+            Writability::Writable => Ok(()),
+            Writability::ReadOnly => Err("The original target is read-only".into()),
+            Writability::Disabled => Err("The original target is disabled".into()),
+        }
+    }
+
+    /// The one answer the delivery protocol may wait on (#58). Only the temporarily
+    /// read-only/disabled composer of the bound editor is waited for; a destroyed,
+    /// rebuilt, unsupported or password control is refused at once so its existing
+    /// fallback wording and timing do not change.
+    fn readiness(&self) -> TargetReadiness {
+        match self.writability() {
+            Ok(Writability::Writable) => TargetReadiness::Ready,
+            Ok(Writability::ReadOnly | Writability::Disabled) => {
+                TargetReadiness::TemporarilyUnwritable
+            }
+            Err(_) => TargetReadiness::Refused,
+        }
     }
 
     fn content(&self) -> AppResult<String> {

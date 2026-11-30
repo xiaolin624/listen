@@ -28,11 +28,13 @@
 //! for it is a product decision this module does not take.
 
 use crate::{
-    AppResult, Delivery, Target, delivery::DeliveryLedger, elapsed_ms, normalize_newlines,
+    AppResult, Delivery, Target, TargetReadiness, delivery::DeliveryLedger, elapsed_ms,
+    normalize_newlines,
 };
 use std::{
     sync::{Arc, Mutex, MutexGuard},
-    time::Instant,
+    thread,
+    time::{Duration, Instant},
 };
 
 /// Only one delivery may write to a target at a time. Segments finish at their own
@@ -44,6 +46,77 @@ static TARGET_WRITER: Mutex<()> = Mutex::new(());
 
 /// The one separator between an existing draft and the text appended after it.
 const SEPARATOR: &str = "\n";
+
+/// How long a delivery waits for a bound target that reports itself temporarily
+/// read-only or disabled, and how often it asks. A host keeps its composer read-only
+/// while it is still generating its own reply, and accepts output again once it stops,
+/// so a bounded wait turns a would-be fallback panel into the normal direct write (#58).
+pub(crate) const TARGET_WAIT_BUDGET: Duration = Duration::from_secs(3);
+pub(crate) const TARGET_WAIT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The one bounded wait for a temporarily unwritable bound target, and what it cost.
+pub(crate) struct TargetWait {
+    /// Milliseconds spent asking the bound target to accept output again. Zero when
+    /// the first probe already found a writable target (or a final refusal).
+    pub(crate) waited_ms: u64,
+    /// Whether the budget expired with the target still reporting itself unwritable.
+    /// The delivery then reports the fallback with [`still_unwritable`].
+    pub(crate) expired: bool,
+}
+
+/// Ask the one bound target to accept output, waiting at most [`TARGET_WAIT_BUDGET`]
+/// in [`TARGET_WAIT_INTERVAL`] steps. Only the editor bound at capture start is asked;
+/// no other control is selected, and nothing is written while it refuses output.
+pub(crate) fn await_writable(target: &Arc<Mutex<Box<dyn Target>>>) -> TargetWait {
+    await_writable_with(
+        TARGET_WAIT_BUDGET,
+        TARGET_WAIT_INTERVAL,
+        Instant::now,
+        thread::sleep,
+        || lock(target).readiness(),
+    )
+}
+
+/// The wait policy. `now` and `pause` are injected so it is tested without waiting: a
+/// temporarily unwritable answer buys one interval, a writable (or finally refused)
+/// answer ends the wait, and the budget ends it too.
+fn await_writable_with(
+    budget: Duration,
+    interval: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut pause: impl FnMut(Duration),
+    mut readiness: impl FnMut() -> TargetReadiness,
+) -> TargetWait {
+    let started = now();
+    let expired = loop {
+        match readiness() {
+            TargetReadiness::Ready | TargetReadiness::Refused => break false,
+            TargetReadiness::TemporarilyUnwritable => {
+                if now().saturating_duration_since(started) >= budget {
+                    break true;
+                }
+                pause(interval);
+            }
+        }
+    };
+    TargetWait {
+        waited_ms: now()
+            .saturating_duration_since(started)
+            .as_millis()
+            .min(u64::MAX as u128) as u64,
+        expired,
+    }
+}
+
+/// The clause a fallback reports when the bounded wait ended with the bound target
+/// still refusing output. It names the wait and the reason a host behaves that way
+/// (#58), so the panel is no longer a mystery.
+pub(crate) fn still_unwritable() -> String {
+    format!(
+        "The original target stayed read-only or disabled for {} seconds (for example, the assistant was still generating its reply)",
+        TARGET_WAIT_BUDGET.as_secs()
+    )
+}
 
 /// The separator one append inserts before its text. An empty draft gets none, so
 /// the delivered text never starts with a blank line.
@@ -406,6 +479,108 @@ fn failed_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A clock the injected pauses advance, so the wait policy is tested without
+    /// waiting in real time.
+    fn clock() -> Arc<Mutex<Instant>> {
+        Arc::new(Mutex::new(Instant::now()))
+    }
+
+    #[test]
+    fn a_target_that_becomes_writable_again_is_waited_for_and_the_wait_is_measured() {
+        let now = clock();
+        let advanced = now.clone();
+        let mut pauses = Vec::new();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let answered = probes.clone();
+        let wait = await_writable_with(
+            Duration::from_secs(3),
+            Duration::from_millis(100),
+            || *now.lock().unwrap(),
+            |interval| {
+                pauses.push(interval);
+                *advanced.lock().unwrap() += interval;
+            },
+            || {
+                if answered.fetch_add(1, Ordering::SeqCst) < 2 {
+                    TargetReadiness::TemporarilyUnwritable
+                } else {
+                    TargetReadiness::Ready
+                }
+            },
+        );
+
+        assert_eq!(probes.load(Ordering::SeqCst), 3);
+        assert_eq!(pauses, vec![Duration::from_millis(100); 2]);
+        assert_eq!(wait.waited_ms, 200);
+        assert!(
+            !wait.expired,
+            "the target became writable inside the budget"
+        );
+    }
+
+    #[test]
+    fn a_target_that_never_becomes_writable_stops_at_the_budget() {
+        let now = clock();
+        let advanced = now.clone();
+        let mut pauses = Vec::new();
+        let wait = await_writable_with(
+            Duration::from_secs(3),
+            Duration::from_millis(100),
+            || *now.lock().unwrap(),
+            |interval| {
+                pauses.push(interval);
+                *advanced.lock().unwrap() += interval;
+            },
+            || TargetReadiness::TemporarilyUnwritable,
+        );
+
+        assert!(wait.expired);
+        assert_eq!(wait.waited_ms, 3_000);
+        assert_eq!(pauses.len(), 30, "the wait never exceeds its 3 s budget");
+        assert_eq!(pauses.iter().sum::<Duration>(), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_writable_target_is_answered_once_and_never_paused() {
+        let now = clock();
+        let mut paused = false;
+        let wait = await_writable_with(
+            Duration::from_secs(3),
+            Duration::from_millis(100),
+            || *now.lock().unwrap(),
+            |_| paused = true,
+            || TargetReadiness::Ready,
+        );
+
+        assert_eq!(wait.waited_ms, 0);
+        assert!(!wait.expired);
+        assert!(!paused, "a writable target is never made to wait");
+    }
+
+    #[test]
+    fn a_finally_refused_target_is_not_waited_for() {
+        let now = clock();
+        let mut paused = false;
+        let wait = await_writable_with(
+            Duration::from_secs(3),
+            Duration::from_millis(100),
+            || *now.lock().unwrap(),
+            |_| paused = true,
+            || TargetReadiness::Refused,
+        );
+
+        assert_eq!(wait.waited_ms, 0);
+        assert!(
+            !wait.expired,
+            "a final refusal keeps its own wording and timing"
+        );
+        assert!(
+            !paused,
+            "a destroyed or rebuilt element is never waited for"
+        );
+    }
 
     #[test]
     fn an_append_value_has_one_separator_and_round_trips() {
