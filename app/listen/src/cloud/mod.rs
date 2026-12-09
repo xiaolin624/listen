@@ -22,7 +22,7 @@ pub use budget::{Attempt, LedgerSnapshot, TrialLedger, Usage};
 #[cfg(windows)]
 pub use credentials::{CREDENTIAL_TARGET, LocalCredentials, local_settings};
 #[cfg(windows)]
-pub use free_only::{FreeOnlyStatusSource, child_environment};
+pub use free_only::{FreeOnlyStatusSource, child_environment, query_with};
 pub use pcm::{PcmSpoolWriter, PcmStream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

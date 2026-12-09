@@ -278,6 +278,22 @@ const INHERITED_CHILD_KEYS: [&str; 10] = [
     "LOCALAPPDATA",
 ];
 
+/// #59: the CLI checks npm for a newer version at most once a day and, when it
+/// finds one, runs `npm install -g` inside the read-only query. That install took
+/// ~57 s on this machine, far past `QUERY_DEADLINE`. `npm_config_offline` keeps
+/// npm off the network (a warm cache resolves in ~2.2 s, a cold cache fails at
+/// once instead of hanging); audit, fund and the update notifier remove npm's
+/// other network round trips. `NO_UPDATE_NOTIFIER=1` is the CLI's own switch
+/// (2.20.0 skips the whole check), so the query never reaches npm at all; the
+/// npm switches remain for a CLI version that ignores that switch.
+const SELF_UPDATE_GUARD: [(&str, &str); 5] = [
+    ("npm_config_offline", "true"),
+    ("npm_config_audit", "false"),
+    ("npm_config_fund", "false"),
+    ("npm_config_update_notifier", "false"),
+    ("NO_UPDATE_NOTIFIER", "1"),
+];
+
 /// Pure: the complete environment for the CLI. `parent` is the case-insensitive
 /// lookup the caller provides (on Windows `std::env::var` already is one).
 ///
@@ -298,6 +314,9 @@ pub fn child_environment(parent: impl Fn(&str) -> Option<String>) -> Vec<(String
     environment.push(("BAILIAN_CALLER_TYPE".to_owned(), "script".to_owned()));
     environment.push(("BAILIAN_CALLER_NAME".to_owned(), "codex".to_owned()));
     environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
+    for (key, value) in SELF_UPDATE_GUARD {
+        environment.push((key.to_owned(), value.to_owned()));
+    }
     environment
 }
 
@@ -313,14 +332,25 @@ fn first_json(bytes: &[u8]) -> Result<Value, CloudError> {
 }
 
 fn query(arguments: &[&str]) -> Result<Vec<u8>, CloudError> {
+    query_with("bl.cmd", arguments, |key| std::env::var(key).ok())
+}
+
+/// The injectable form of `query`: `program` is the CLI command and `parent` is
+/// the environment lookup. The integration test uses it to run the real
+/// spawn/Job/deadline path with a fake CLI that tries to self-update (#59).
+pub fn query_with(
+    program: &str,
+    arguments: &[&str],
+    parent: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<u8>, CloudError> {
     // #57: the CLI must not inherit the parent environment. A leftover local
     // proxy (and the duplicate `HTTP_PROXY`/`http_proxy` keys this machine
     // carries) turned every check into a connection failure, while the model path
     // itself is direct (WinHTTP, system proxy off). Only what the CLI needs is
     // passed, so the read-only check uses the same network path as the model.
-    let environment = child_environment(|key| std::env::var(key).ok());
+    let environment = child_environment(parent);
     let mut child = Command::new("cmd.exe")
-        .args(["/d", "/s", "/c", "bl.cmd"])
+        .args(["/d", "/s", "/c", program])
         .args(arguments)
         .args([
             "--console-region",
@@ -692,6 +722,29 @@ mod tests {
         assert!(no_proxy.contains("alibabacloud.com"), "{no_proxy}");
         assert!(no_proxy.contains("aliyun.com"), "{no_proxy}");
         assert_eq!(value("no_proxy"), Some(no_proxy));
+    }
+
+    #[test]
+    fn the_child_environment_disables_the_cli_self_update() {
+        // #59: the CLI checks for a newer version at most once a day and can run
+        // `npm install -g` inside the read-only query. Both npm's network switches
+        // and the CLI's own self-update switch must be present before the spawn.
+        let environment = child_environment(parent_with(&CLI_NEEDS));
+        let value = |key: &str| {
+            environment
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        for (key, expected) in [
+            ("npm_config_offline", "true"),
+            ("npm_config_audit", "false"),
+            ("npm_config_fund", "false"),
+            ("npm_config_update_notifier", "false"),
+            ("NO_UPDATE_NOTIFIER", "1"),
+        ] {
+            assert_eq!(value(key), Some(expected), "{key}");
+        }
     }
 
     #[test]
